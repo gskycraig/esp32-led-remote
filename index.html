@@ -31,6 +31,9 @@
   .small { font-size: .85em; color: #888; }
   .link { background: none; border: none; color: #8ab; padding: 0; text-decoration: underline; }
   [hidden] { display: none !important; }
+  .stk { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #262626; }
+  .up { color: #f55; } .down { color: #3c6; } .flat { color: #ccc; }
+  #codes { flex: 1; min-width: 0; }
 </style>
 </head>
 <body>
@@ -61,6 +64,7 @@
       <button data-m="solid">恆亮</button>
       <button data-m="breath">呼吸</button>
       <button data-m="weather">天氣</button>
+      <button data-m="stock">股價</button>
     </div>
   </div>
   <div class="row"><label>顏色</label><input type="color" id="color" value="#00c8ff"></div>
@@ -69,6 +73,10 @@
   <div class="row"><label>呼吸週期 <span id="perv"></span> 秒</label>
     <input type="range" id="period" min="300" max="5000" step="100" value="1500"></div>
   <p id="wx" style="color:#aaa"></p>
+<div class="row"><label>股票代號（逗號分隔，最多 5 檔；加權指數填 t00；燈看第一檔）</label>
+  <div style="display:flex;gap:8px"><input type="text" id="codes" autocapitalize="off" spellcheck="false"
+    placeholder="2330,0050,t00"><button id="saveCodes">儲存</button></div>
+  <div id="stocks"></div></div>
 </div>
 <p class="small" id="foot" hidden><button class="link" id="logout">登出／修改連線設定</button></p>
 
@@ -79,6 +87,30 @@ const KEY = 'esp32_led_remote_v1';  // localStorage 的鍵
 const $ = id => document.getElementById(id);
 
 const WEATHER_ZH = { clear: '晴', cloudy: '多雲', fog: '霧', rain: '會下雨', snow: '下雪', storm: '雷雨' };
+// 股票列表：台股習慣漲紅跌綠
+function showStocks(s) {
+  if (document.activeElement !== $('codes')) $('codes').value = s.codes || '';
+  const box = $('stocks');
+  box.textContent = '';
+  (s.stocks || []).forEach(q => {
+    const row = document.createElement('div');
+    row.className = 'stk';
+    const left = document.createElement('span');
+    left.textContent = (q.n || '') + (q.c === 't00' ? '' : ' ' + q.c);
+    const right = document.createElement('span');
+    if (!q.ok) {
+      right.className = 'flat';
+      right.textContent = q.n ? '暫無報價' : q.f ? '查無此代號' : '查詢中…';
+    } else {
+      const d = q.p - q.y, pct = d / q.y * 100;
+      right.className = d > 0 ? 'up' : d < 0 ? 'down' : 'flat';
+      right.textContent = q.p.toFixed(2) + '　' + (d > 0 ? '▲' : d < 0 ? '▼' : '') +
+        Math.abs(d).toFixed(2) + '（' + (pct > 0 ? '+' : '') + pct.toFixed(2) + '%）';
+    }
+    row.append(left, right);
+    box.append(row);
+  });
+}
 function showWeather(w) {
   if (!w || !WEATHER_ZH[w.kind]) { $('wx').textContent = '天氣：尚未取得'; return; }
   $('wx').textContent = '天氣：' + WEATHER_ZH[w.kind] + '　' + w.temp.toFixed(1) + '°C　3 小時內降雨機率 ' + w.pop + '%';
@@ -98,6 +130,7 @@ function labels() {
 
 function showState(s) {
   showWeather(s.weather);
+  showStocks(s);
   // 剛動過控制項的 1 秒內不要被回傳的狀態蓋掉，避免滑桿跳動
   if (Date.now() - lastInput < 1000) return;
   mode = s.mode;
@@ -201,11 +234,19 @@ $('logout').addEventListener('click', () => {
   showLogin(saved);
 });
 
+function saveCodes() {
+  $('codes').blur();
+  if (client && client.connected)
+    client.publish(prefix + '/set', new URLSearchParams({ stocks: $('codes').value }).toString(), { qos: 1 });
+}
+$('saveCodes').addEventListener('click', saveCodes);
+$('codes').addEventListener('keydown', e => { if (e.key === 'Enter') saveCodes(); });
+
 document.querySelectorAll('.modes button').forEach(b =>
   b.addEventListener('click', () => { mode = b.dataset.m; push(); }));
 ['color', 'bri', 'period'].forEach(id => $(id).addEventListener('input', () => {
   if (id === 'period') { if (mode !== 'breath' && mode !== 'weather') mode = 'breath'; }  // 調週期 → 呼吸
-  else if (id === 'color') { if (mode === 'off' || mode === 'weather') mode = 'solid'; } // 選顏色 → 恆亮
+  else if (id === 'color') { if (mode === 'off' || mode === 'weather' || mode === 'stock') mode = 'solid'; } // 選顏色 → 恆亮
   else if (mode === 'off') mode = 'solid';                                               // 調亮度 → 打開
   push();
 }));
