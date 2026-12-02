@@ -43,6 +43,7 @@
          display: flex; align-items: flex-end; justify-content: center; padding: 10px; box-sizing: border-box;
          color: #555; font-size: .8em; text-align: center; }
   #pad.active { border-color: #2a7; }
+  #pad.tap { background: #23402f; }
   .mbtns { display: flex; gap: 8px; margin-top: 8px; }
   .mbtns button { flex: 1; padding: 14px 0; border: 1px solid #444; border-radius: 8px; background: #222;
                   color: #eee; font-size: 1em; }
@@ -325,7 +326,10 @@ pad.addEventListener('pointermove', e => {
 function padUp(e) {
   if (!pts.delete(e.pointerId)) return;
   if (pts.size === 0) {
-    if (e.timeStamp - tapStart < 300 && tapMoved < 15) clicks.push(tapMax >= 2 ? 2 : 1);   // 輕點
+    if (e.timeStamp - tapStart < 350 && tapMoved < 30) {   // 輕點（手指稍微晃一下也算）
+      clicks.push(tapMax >= 2 ? 2 : 1);
+      padFlash();
+    }
     wheelAcc = 0;
     pad.classList.remove('active');
     mouseFlush();
@@ -335,6 +339,10 @@ pad.addEventListener('pointerup', padUp);
 pad.addEventListener('pointercancel', padUp);
 pad.addEventListener('contextmenu', e => e.preventDefault());
 
+function padFlash() {   // 觸控板閃一下：讓人知道點擊有送出去
+  pad.classList.add('tap');
+  setTimeout(() => pad.classList.remove('tap'), 150);
+}
 function mouseFlush() {
   const ix = Math.trunc(mx), iy = Math.trunc(my), parts = [];
   if (ix || iy) { parts.push('m ' + ix + ' ' + iy); mx -= ix; my -= iy; }
@@ -344,8 +352,8 @@ function mouseFlush() {
   if (parts.length) mouseSend(parts.join(';'));
 }
 setInterval(mouseFlush, MOUSE_MS);
-$('mL').addEventListener('click', () => { mouseWake(); clicks.push(1); mouseFlush(); });
-$('mR').addEventListener('click', () => { mouseWake(); clicks.push(2); mouseFlush(); });
+$('mL').addEventListener('click', () => { mouseWake(); clicks.push(1); padFlash(); mouseFlush(); });
+$('mR').addEventListener('click', () => { mouseWake(); clicks.push(2); padFlash(); mouseFlush(); });
 $('mHold').addEventListener('click', () => {
   mouseWake();
   held = !held;
