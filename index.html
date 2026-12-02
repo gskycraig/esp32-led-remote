@@ -38,6 +38,15 @@
              border-radius: 8px; background: #1b1b1b; color: #eee; font-size: 1em; font-family: monospace; }
   select { padding: 9px; border: 1px solid #444; border-radius: 8px; background: #1b1b1b; color: #eee; font-size: 1em; }
   h2 { font-size: 1.1em; margin-top: 28px; border-top: 1px solid #333; padding-top: 16px; }
+  #pad { height: 280px; margin-top: 8px; border: 1px solid #444; border-radius: 12px; background: #161616;
+         touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+         display: flex; align-items: flex-end; justify-content: center; padding: 10px; box-sizing: border-box;
+         color: #555; font-size: .8em; text-align: center; }
+  #pad.active { border-color: #2a7; }
+  .mbtns { display: flex; gap: 8px; margin-top: 8px; }
+  .mbtns button { flex: 1; padding: 14px 0; border: 1px solid #444; border-radius: 8px; background: #222;
+                  color: #eee; font-size: 1em; }
+  #mHold.on { background: #2a7; border-color: #2a7; }
 </style>
 </head>
 <body>
@@ -81,6 +90,13 @@
   <div style="display:flex;gap:8px"><input type="text" id="codes" autocapitalize="off" spellcheck="false"
     placeholder="2330,0050,t00"><button id="saveCodes">儲存</button></div>
   <div id="stocks"></div></div>
+
+<h2>觸控板</h2>
+<div id="pad">一指移動・輕點＝左鍵・兩指輕點＝右鍵・兩指上下滑＝捲動</div>
+<div class="mbtns"><button id="mL">左鍵</button><button id="mHold">按住左鍵</button><button id="mR">右鍵</button></div>
+<div class="row" style="margin-top:12px"><label>游標速度 <span id="sensv"></span></label>
+  <input type="range" id="sens" min="1" max="10" value="5"></div>
+<p id="mst" style="color:#888;font-size:.9em"></p>
 
 <h2>USB 鍵盤</h2>
 <p id="kst" style="color:#aaa">檢查中…</p>
@@ -263,6 +279,81 @@ function saveCodes() {
 }
 $('saveCodes').addEventListener('click', saveCodes);
 $('codes').addEventListener('keydown', e => { if (e.key === 'Enter') saveCodes(); });
+
+// ---- 觸控板的傳送：遠端走 MQTT（QoS 0：漏一兩則移動沒關係，不要重送）
+const MOUSE_MS = 50;
+function mouseWake() {}
+function mouseSend(msg) {
+  if (client && client.connected) client.publish(prefix + '/mouse', msg, { qos: 0, retain: false });
+}
+// ---- 觸控板：累積手指移動量，每 MOUSE_MS 毫秒送一次給板子（格式見韌體 usbmouse_cmd）
+const pad = $('pad'), pts = new Map();
+let mx = 0, my = 0, mw = 0, wheelAcc = 0, tapStart = 0, tapMoved = 0, tapMax = 0, held = false, clicks = [];
+const SENS_KEY = 'esp32_touchpad_sens';
+$('sens').value = localStorage.getItem(SENS_KEY) || 5;
+function sensLabel() { $('sensv').textContent = $('sens').value; }
+$('sens').addEventListener('input', () => { localStorage.setItem(SENS_KEY, $('sens').value); sensLabel(); });
+sensLabel();
+
+pad.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  mouseWake();
+  pad.setPointerCapture(e.pointerId);
+  if (pts.size === 0) { tapStart = e.timeStamp; tapMoved = 0; tapMax = 0; }
+  pts.set(e.pointerId, { x: e.clientX, y: e.clientY, t: e.timeStamp });
+  tapMax = Math.max(tapMax, pts.size);
+  pad.classList.add('active');
+});
+pad.addEventListener('pointermove', e => {
+  const p = pts.get(e.pointerId);
+  if (!p) return;
+  e.preventDefault();
+  const dx = e.clientX - p.x, dy = e.clientY - p.y, dt = Math.max(e.timeStamp - p.t, 1);
+  p.x = e.clientX; p.y = e.clientY; p.t = e.timeStamp;
+  tapMoved += Math.abs(dx) + Math.abs(dy);
+  if (pts.size === 1) {
+    // 一指：移動游標。手指越快、游標走越遠（加速度）
+    const speed = Math.hypot(dx, dy) / dt;   // px/ms
+    const gain = $('sens').value * 0.4 * (1 + Math.min(speed, 3));
+    mx += dx * gain; my += dy * gain;
+  } else if (pts.size === 2 && e.pointerId === pts.keys().next().value) {
+    // 兩指：捲動（只看第一指）。手指往下拖 = 內容往下 = 往上捲，跟手機一樣
+    wheelAcc += dy;
+    while (Math.abs(wheelAcc) >= 20) { const s = Math.sign(wheelAcc); mw += s; wheelAcc -= s * 20; }
+  }
+});
+function padUp(e) {
+  if (!pts.delete(e.pointerId)) return;
+  if (pts.size === 0) {
+    if (e.timeStamp - tapStart < 300 && tapMoved < 15) clicks.push(tapMax >= 2 ? 2 : 1);   // 輕點
+    wheelAcc = 0;
+    pad.classList.remove('active');
+    mouseFlush();
+  }
+}
+pad.addEventListener('pointerup', padUp);
+pad.addEventListener('pointercancel', padUp);
+pad.addEventListener('contextmenu', e => e.preventDefault());
+
+function mouseFlush() {
+  const ix = Math.trunc(mx), iy = Math.trunc(my), parts = [];
+  if (ix || iy) { parts.push('m ' + ix + ' ' + iy); mx -= ix; my -= iy; }
+  if (mw) { parts.push('w ' + mw); mw = 0; }
+  clicks.forEach(c => parts.push('c ' + c));
+  clicks = [];
+  if (parts.length) mouseSend(parts.join(';'));
+}
+setInterval(mouseFlush, MOUSE_MS);
+$('mL').addEventListener('click', () => { mouseWake(); clicks.push(1); mouseFlush(); });
+$('mR').addEventListener('click', () => { mouseWake(); clicks.push(2); mouseFlush(); });
+$('mHold').addEventListener('click', () => {
+  mouseWake();
+  held = !held;
+  $('mHold').classList.toggle('on', held);
+  $('mHold').textContent = held ? '放開左鍵' : '按住左鍵';
+  mouseFlush();
+  mouseSend('b ' + (held ? 1 : 0));
+});
 
 // ---- USB 鍵盤（文字透過 MQTT <prefix>/type 送給板子）
 let kTimer = null;
