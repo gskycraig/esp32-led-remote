@@ -34,6 +34,10 @@
   .stk { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #262626; }
   .up { color: #f55; } .down { color: #3c6; } .flat { color: #ccc; }
   #codes { flex: 1; min-width: 0; }
+  textarea { width: 100%; box-sizing: border-box; min-height: 120px; padding: 10px; border: 1px solid #444;
+             border-radius: 8px; background: #1b1b1b; color: #eee; font-size: 1em; font-family: monospace; }
+  select { padding: 9px; border: 1px solid #444; border-radius: 8px; background: #1b1b1b; color: #eee; font-size: 1em; }
+  h2 { font-size: 1.1em; margin-top: 28px; border-top: 1px solid #333; padding-top: 16px; }
 </style>
 </head>
 <body>
@@ -77,6 +81,22 @@
   <div style="display:flex;gap:8px"><input type="text" id="codes" autocapitalize="off" spellcheck="false"
     placeholder="2330,0050,t00"><button id="saveCodes">儲存</button></div>
   <div id="stocks"></div></div>
+
+<h2>USB 鍵盤</h2>
+<p id="kst" style="color:#aaa">檢查中…</p>
+<div class="row"><label>要打的文字（只支援英數字與符號；換行會按 Enter）</label>
+  <textarea id="ktext" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea></div>
+<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+  <select id="kdelay">
+    <option value="0" selected>立刻開始</option>
+    <option value="3">3 秒後開始</option>
+    <option value="5">5 秒後開始</option>
+    <option value="10">10 秒後開始</option>
+  </select>
+  <button id="ksend">開始打字</button>
+  <button id="kstop">停止</button>
+</div>
+<p class="small">電腦的輸入法要切成<b>英文</b>，不然會打成注音。字會打進電腦上目前選取的視窗。</p>
 </div>
 <p class="small" id="foot" hidden><button class="link" id="logout">登出／修改連線設定</button></p>
 
@@ -131,6 +151,7 @@ function labels() {
 function showState(s) {
   showWeather(s.weather);
   showStocks(s);
+  kShow(s);
   // 剛動過控制項的 1 秒內不要被回傳的狀態蓋掉，避免滑桿跳動
   if (Date.now() - lastInput < 1000) return;
   mode = s.mode;
@@ -182,7 +203,7 @@ function connect(cfg) {
     reconnectPeriod: 3000, connectTimeout: 10000, clean: true,
   });
   client.on('connect', () => {
-    client.subscribe([prefix + '/state', prefix + '/online'], { qos: 1 });
+    client.subscribe([prefix + '/state', prefix + '/online', prefix + '/kbd'], { qos: 1 });
     refreshControls();
     if (!boardOnline) setStatus('wait', '已連上雲端，等待板子回應…');
   });
@@ -190,6 +211,7 @@ function connect(cfg) {
     const text = payload.toString();
     if (topic === prefix + '/online') { boardOnline = text === '1'; refreshControls(); }
     else if (topic === prefix + '/state') { try { showState(JSON.parse(text)); } catch (e) {} }
+    else if (topic === prefix + '/kbd') { try { kResult(JSON.parse(text)); } catch (e) {} }
   });
   client.on('reconnect', () => setStatus('wait', '重新連線中…'));
   client.on('offline', () => { setStatus('bad', '網路中斷，重試中…'); refreshControls(); });
@@ -241,6 +263,41 @@ function saveCodes() {
 }
 $('saveCodes').addEventListener('click', saveCodes);
 $('codes').addEventListener('keydown', e => { if (e.key === 'Enter') saveCodes(); });
+
+// ---- USB 鍵盤（文字透過 MQTT <prefix>/type 送給板子）
+let kTimer = null;
+function kShow(k, extra) {
+  if (kTimer) return;   // 倒數中不要蓋掉倒數文字
+  if (k.usb === undefined) { $('kst').textContent = '板子韌體太舊，沒有鍵盤功能'; return; }
+  if (!k.usb) { $('kst').textContent = '電腦沒有認到鍵盤：板子標「USB」的那個孔要接到電腦'; return; }
+  $('kst').textContent = extra || (k.pending ? '打字中…還剩 ' + k.pending + ' 字' : '已連接電腦，可以打字');
+}
+function kResult(k) {   // 板子回報這次送出的結果
+  if (k.queued < 0) { kShow(k, k.usb ? '板子忙不過來，等前一段打完再送' : undefined); return; }
+  if (k.queued === 0 && !k.skipped) { kShow(k, '已停止'); return; }
+  kShow(k, '打字中…' + (k.skipped ? '（跳過 ' + k.skipped + ' 個非英文字元）' : ''));
+}
+function kSend() {
+  const text = $('ktext').value;
+  if (!text) return;
+  if (!client || !client.connected) { $('kst').textContent = '還沒連上'; return; }
+  if (new TextEncoder().encode(text).length > 4000) { $('kst').textContent = '太長了，一次最多約 4000 字'; return; }
+  let n = +$('kdelay').value;
+  clearInterval(kTimer); kTimer = null;
+  // QoS 0、不保留：斷線重連時寧可漏掉，也不要讓板子重打一次
+  const go = () => { client.publish(prefix + '/type', text, { qos: 0, retain: false }); $('kst').textContent = '送出中…'; };
+  if (n === 0) { go(); return; }
+  $('kst').textContent = n + ' 秒後開始';
+  kTimer = setInterval(() => {
+    if (--n > 0) { $('kst').textContent = n + ' 秒後開始'; return; }
+    clearInterval(kTimer); kTimer = null; go();
+  }, 1000);
+}
+$('ksend').addEventListener('click', kSend);
+$('kstop').addEventListener('click', () => {
+  clearInterval(kTimer); kTimer = null;
+  if (client && client.connected) client.publish(prefix + '/type/cancel', '1', { qos: 0, retain: false });
+});
 
 document.querySelectorAll('.modes button').forEach(b =>
   b.addEventListener('click', () => { mode = b.dataset.m; push(); }));
