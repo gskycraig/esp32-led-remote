@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>ESP32-S3 RGB 燈（遠端）</title>
+<!-- MQTT.js：固定版本＋SRI 雜湊，CDN 上的檔案被竄改時瀏覽器會拒絕執行 -->
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.17.0/dist/mqtt.min.js"
+        integrity="sha384-lZUG9jmSBWAyKNozVczkWRUdfxVgKyhOKY1Do0G71s6q+DxHIsq+JAHZNGb9nFoO"
+        crossorigin="anonymous"></script>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 420px; margin: 24px auto; padding: 0 16px;
+         background: #111; color: #eee; }
+  h1 { font-size: 1.3em; margin-bottom: 4px; }
+  .row { margin: 22px 0; }
+  label { display: block; margin-bottom: 8px; color: #aaa; }
+  .modes { display: flex; gap: 8px; }
+  button { padding: 12px; border: 1px solid #444; border-radius: 8px; background: #222; color: #eee;
+           font-size: 1em; }
+  .modes button { flex: 1; }
+  .modes button.on { background: #2a7; border-color: #2a7; }
+  input[type=color] { width: 100%; height: 56px; border: none; padding: 0; background: none; }
+  input[type=range] { width: 100%; }
+  input[type=text], input[type=password] { width: 100%; box-sizing: border-box; padding: 10px;
+           border: 1px solid #444; border-radius: 8px; background: #1b1b1b; color: #eee; font-size: 1em; }
+  #status { display: flex; gap: 8px; align-items: center; color: #aaa; font-size: .95em; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: #666; flex: none; }
+  .dot.ok { background: #2c8; } .dot.bad { background: #e55; } .dot.wait { background: #db3; }
+  #controls.disabled { opacity: .4; pointer-events: none; }
+  .small { font-size: .85em; color: #888; }
+  .link { background: none; border: none; color: #8ab; padding: 0; text-decoration: underline; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<h1>ESP32-S3 RGB 燈</h1>
+<div id="status"><span class="dot" id="dot"></span><span id="stxt">尚未連線</span></div>
+
+<!-- 登入：帳密只存在這支手機的瀏覽器裡（勾選「記住」時），不會送到 GitHub -->
+<form id="login" hidden>
+  <div class="row"><label>MQTT 伺服器位址（可寫成 位址:連接埠，預設連接埠 8084）</label>
+    <input type="text" id="host" autocomplete="off" autocapitalize="off" spellcheck="false"
+           placeholder="xxxxxxxx.ala.asia-southeast1.emqxsl.com"></div>
+  <div class="row"><label>帳號</label>
+    <input type="text" id="user" autocomplete="username" autocapitalize="off" spellcheck="false"></div>
+  <div class="row"><label>密碼</label>
+    <input type="password" id="pass" autocomplete="current-password"></div>
+  <div class="row"><label>主題前綴</label>
+    <input type="text" id="prefix" autocapitalize="off" spellcheck="false" value="gsky-led"></div>
+  <div class="row"><label style="display:inline"><input type="checkbox" id="remember" checked>
+    在這支手機記住</label></div>
+  <button type="submit" style="width:100%">連線</button>
+</form>
+
+<div id="controls" class="disabled" hidden>
+  <div class="row">
+    <label>模式</label>
+    <div class="modes">
+      <button data-m="off">關</button>
+      <button data-m="solid">恆亮</button>
+      <button data-m="breath">呼吸</button>
+    </div>
+  </div>
+  <div class="row"><label>顏色</label><input type="color" id="color" value="#00c8ff"></div>
+  <div class="row"><label>亮度 <span id="briv"></span></label>
+    <input type="range" id="bri" min="1" max="255" value="128"></div>
+  <div class="row"><label>呼吸週期 <span id="perv"></span> 秒</label>
+    <input type="range" id="period" min="300" max="5000" step="100" value="1500"></div>
+</div>
+<p class="small" id="foot" hidden><button class="link" id="logout">登出／修改連線設定</button></p>
+
+<script>
+const DEFAULT_HOST = 'ba18c681.ala.asia-southeast1.emqxsl.com';            // 填 broker 位址後，第一次登入就不用自己打
+const DEFAULT_WSS_PORT = 8084;      // EMQX Cloud 的 WebSocket over TLS 連接埠
+const KEY = 'esp32_led_remote_v1';  // localStorage 的鍵
+const $ = id => document.getElementById(id);
+
+let client = null, prefix = 'gsky-led', mode = 'breath';
+let boardOnline = false, lastInput = 0, sendTimer = null;
+
+function setStatus(cls, text) { $('dot').className = 'dot ' + cls; $('stxt').textContent = text; }
+
+function labels() {
+  document.querySelectorAll('.modes button')
+    .forEach(b => b.classList.toggle('on', b.dataset.m === mode));
+  $('briv').textContent = Math.round($('bri').value / 2.55) + '%';
+  $('perv').textContent = ($('period').value / 1000).toFixed(1);
+}
+
+function showState(s) {
+  // 剛動過控制項的 1 秒內不要被回傳的狀態蓋掉，避免滑桿跳動
+  if (Date.now() - lastInput < 1000) return;
+  mode = s.mode;
+  $('color').value = '#' + [s.r, s.g, s.b].map(v => v.toString(16).padStart(2, '0')).join('');
+  $('bri').value = s.bri;
+  $('period').value = s.period;
+  labels();
+}
+
+function current() {
+  const c = $('color').value;
+  return new URLSearchParams({ mode, r: parseInt(c.substr(1, 2), 16), g: parseInt(c.substr(3, 2), 16),
+    b: parseInt(c.substr(5, 2), 16), bri: $('bri').value, period: $('period').value }).toString();
+}
+
+// 拖滑桿時每 150ms 最多送一次，放開後一定會送出最後的值
+function push() {
+  lastInput = Date.now();
+  labels();
+  if (sendTimer) return;
+  sendTimer = setTimeout(() => {
+    sendTimer = null;
+    if (client && client.connected) client.publish(prefix + '/set', current(), { qos: 1 });
+  }, 150);
+}
+
+function refreshControls() {
+  const ok = client && client.connected && boardOnline;
+  $('controls').classList.toggle('disabled', !ok);
+  if (!client || !client.connected) return;
+  if (boardOnline) setStatus('ok', '已連線，板子在線');
+  else setStatus('bad', '已連上雲端，但板子離線（沒電或沒連上 Wi-Fi？）');
+}
+
+function connect(cfg) {
+  if (client) client.end(true);
+  prefix = cfg.prefix || 'gsky-led';
+  boardOnline = false;
+  setStatus('wait', '連線中…');
+  $('login').hidden = true;
+  $('controls').hidden = false;
+  $('foot').hidden = false;
+  refreshControls();
+
+  const hostPort = /:\d+$/.test(cfg.host) ? cfg.host : cfg.host + ':' + DEFAULT_WSS_PORT;
+  client = mqtt.connect('wss://' + hostPort + '/mqtt', {
+    username: cfg.user, password: cfg.pass,
+    clientId: 'web-' + Math.random().toString(16).slice(2, 10),
+    reconnectPeriod: 3000, connectTimeout: 10000, clean: true,
+  });
+  client.on('connect', () => {
+    client.subscribe([prefix + '/state', prefix + '/online'], { qos: 1 });
+    refreshControls();
+    if (!boardOnline) setStatus('wait', '已連上雲端，等待板子回應…');
+  });
+  client.on('message', (topic, payload) => {
+    const text = payload.toString();
+    if (topic === prefix + '/online') { boardOnline = text === '1'; refreshControls(); }
+    else if (topic === prefix + '/state') { try { showState(JSON.parse(text)); } catch (e) {} }
+  });
+  client.on('reconnect', () => setStatus('wait', '重新連線中…'));
+  client.on('offline', () => { setStatus('bad', '網路中斷，重試中…'); refreshControls(); });
+  client.on('error', err => {
+    if (/auth|Not authorized|Bad username/i.test(err.message)) {
+      setStatus('bad', '帳號或密碼錯誤');
+      client.end(true);
+      showLogin(cfg);
+    } else {
+      setStatus('bad', '連線錯誤：' + err.message);
+    }
+  });
+}
+
+function showLogin(cfg) {
+  $('login').hidden = false;
+  $('controls').hidden = true;
+  $('foot').hidden = true;
+  $('host').value = (cfg && cfg.host) || DEFAULT_HOST;
+  $('user').value = (cfg && cfg.user) || '';
+  $('pass').value = '';
+  $('prefix').value = (cfg && cfg.prefix) || 'gsky-led';
+}
+
+$('login').addEventListener('submit', ev => {
+  ev.preventDefault();
+  const cfg = {
+    host: $('host').value.trim().replace(/^[a-z]+:\/\//i, '').replace(/\/.*$/, ''),
+    user: $('user').value.trim(), pass: $('pass').value, prefix: $('prefix').value.trim(),
+  };
+  if (!cfg.host || !cfg.user || !cfg.pass) { setStatus('bad', '請填伺服器、帳號、密碼'); return; }
+  if ($('remember').checked) localStorage.setItem(KEY, JSON.stringify(cfg));
+  else localStorage.removeItem(KEY);
+  connect(cfg);
+});
+
+$('logout').addEventListener('click', () => {
+  const saved = JSON.parse(localStorage.getItem(KEY) || 'null');
+  localStorage.removeItem(KEY);
+  if (client) { client.end(true); client = null; }
+  setStatus('', '尚未連線');
+  showLogin(saved);
+});
+
+document.querySelectorAll('.modes button').forEach(b =>
+  b.addEventListener('click', () => { mode = b.dataset.m; push(); }));
+['color', 'bri', 'period'].forEach(id => $(id).addEventListener('input', () => {
+  if (id === 'period') mode = 'breath';      // 調呼吸週期就切到呼吸模式
+  else if (mode === 'off') mode = 'solid';   // 燈關著時調顏色／亮度就打開
+  push();
+}));
+
+labels();
+if (typeof mqtt === 'undefined') {
+  setStatus('bad', '載入 MQTT 程式庫失敗，請重新整理');
+} else {
+  const saved = JSON.parse(localStorage.getItem(KEY) || 'null');
+  if (saved && saved.host && saved.user && saved.pass) connect(saved); else showLogin(saved);
+}
+</script>
+</body>
+</html>
