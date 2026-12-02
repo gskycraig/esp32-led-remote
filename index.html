@@ -60,6 +60,7 @@
       <button data-m="off">關</button>
       <button data-m="solid">恆亮</button>
       <button data-m="breath">呼吸</button>
+      <button data-m="weather">天氣</button>
     </div>
   </div>
   <div class="row"><label>顏色</label><input type="color" id="color" value="#00c8ff"></div>
@@ -67,6 +68,7 @@
     <input type="range" id="bri" min="1" max="255" value="128"></div>
   <div class="row"><label>呼吸週期 <span id="perv"></span> 秒</label>
     <input type="range" id="period" min="300" max="5000" step="100" value="1500"></div>
+  <p id="wx" style="color:#aaa"></p>
 </div>
 <p class="small" id="foot" hidden><button class="link" id="logout">登出／修改連線設定</button></p>
 
@@ -75,6 +77,12 @@ const DEFAULT_HOST = 'ba18c681.ala.asia-southeast1.emqxsl.com';            // �
 const DEFAULT_WSS_PORT = 8084;      // EMQX Cloud 的 WebSocket over TLS 連接埠
 const KEY = 'esp32_led_remote_v1';  // localStorage 的鍵
 const $ = id => document.getElementById(id);
+
+const WEATHER_ZH = { clear: '晴', cloudy: '多雲', fog: '霧', rain: '會下雨', snow: '下雪', storm: '雷雨' };
+function showWeather(w) {
+  if (!w || !WEATHER_ZH[w.kind]) { $('wx').textContent = '天氣：尚未取得'; return; }
+  $('wx').textContent = '天氣：' + WEATHER_ZH[w.kind] + '　' + w.temp.toFixed(1) + '°C　3 小時內降雨機率 ' + w.pop + '%';
+}
 
 let client = null, prefix = 'gsky-led', mode = 'breath';
 let boardOnline = false, lastInput = 0, sendTimer = null;
@@ -89,6 +97,7 @@ function labels() {
 }
 
 function showState(s) {
+  showWeather(s.weather);
   // 剛動過控制項的 1 秒內不要被回傳的狀態蓋掉，避免滑桿跳動
   if (Date.now() - lastInput < 1000) return;
   mode = s.mode;
@@ -195,8 +204,9 @@ $('logout').addEventListener('click', () => {
 document.querySelectorAll('.modes button').forEach(b =>
   b.addEventListener('click', () => { mode = b.dataset.m; push(); }));
 ['color', 'bri', 'period'].forEach(id => $(id).addEventListener('input', () => {
-  if (id === 'period') mode = 'breath';      // 調呼吸週期就切到呼吸模式
-  else if (mode === 'off') mode = 'solid';   // 燈關著時調顏色／亮度就打開
+  if (id === 'period') { if (mode !== 'breath' && mode !== 'weather') mode = 'breath'; }  // 調週期 → 呼吸
+  else if (id === 'color') { if (mode === 'off' || mode === 'weather') mode = 'solid'; } // 選顏色 → 恆亮
+  else if (mode === 'off') mode = 'solid';                                               // 調亮度 → 打開
   push();
 }));
 
